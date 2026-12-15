@@ -216,15 +216,14 @@ pub fn draw(f: &mut Frame, app: &App) {
     f.render_widget(Block::new().style(surface(TEXT, BACKGROUND)), f.area());
     let [head, body, foot] = Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
 
+    // The session being read (`View::Session`).
+    let reading = app.rows.get(app.proj).filter(|_| app.view == View::Session).and_then(|p| app.visible_sessions().get(app.list_cursor()).map(|i| &p.sessions[*i]));
     let place = match app.view {
         View::Projects | View::Sessions | View::Memory => app.cursor_label().unwrap_or_default(),
         View::Session => app
             .rows
             .get(app.proj)
-            .map(|p| {
-                let s = app.visible_sessions().get(app.list_cursor()).map(|i| &p.sessions[*i]);
-                format!("{} › {} {}", p.cwd.display(), s.map(|s| s.id.chars().take(8).collect::<String>()).unwrap_or_default(), s.and_then(|s| s.title.clone()).unwrap_or_default())
-            })
+            .map(|p| format!("{} › {} {}", p.cwd.display(), reading.map(|s| s.id.chars().take(8).collect::<String>()).unwrap_or_default(), reading.and_then(|s| s.title.clone()).unwrap_or_default()))
             .unwrap_or_default(),
         View::MemoryFile => {
             let file = app.memo.as_ref().and_then(|(p, _)| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -295,14 +294,15 @@ pub fn draw(f: &mut Frame, app: &App) {
                         marker(app.is_ticked(&s.id)),
                         cell(s.id.chars().take(8).collect::<String>(), PURPLE),
                         cell(s.title.clone().unwrap_or_else(|| "(untitled)".into()), if s.title.is_some() { TEXT } else { MUTED }),
+                        number(match s.skills.values().sum::<u64>() { 0 => "-".into(), n => n.to_string() }, PURPLE),
                         number(s.messages.to_string(), GREEN),
                         number(mb(s.bytes), YELLOW),
                         cell(when(&s.last), MUTED),
                     ]).style(stripe(index))
                 })
                 .collect();
-            let widths = [Constraint::Length(3), Constraint::Length(8), Constraint::Fill(1), Constraint::Length(6), Constraint::Length(9), Constraint::Length(16)];
-            let header = Row::new([Cell::from(""), Cell::from("ID"), Cell::from("TITLE"), Cell::from(Line::from("MSGS").right_aligned()), Cell::from(Line::from("SIZE").right_aligned()), Cell::from("LAST (local)")]).style(surface(CYAN, PANEL).bold());
+            let widths = [Constraint::Length(3), Constraint::Length(8), Constraint::Fill(1), Constraint::Length(6), Constraint::Length(6), Constraint::Length(9), Constraint::Length(16)];
+            let header = Row::new([Cell::from(""), Cell::from("ID"), Cell::from("TITLE"), Cell::from(Line::from("SKILLS").right_aligned()), Cell::from(Line::from("MSGS").right_aligned()), Cell::from(Line::from("SIZE").right_aligned()), Cell::from("LAST (local)")]).style(surface(CYAN, PANEL).bold());
             state.select((!vis.is_empty()).then_some(app.cursor));
             f.render_stateful_widget(Table::new(rows, widths).header(header).row_highlight_style(hl).block(Block::new().borders(Borders::TOP).border_style(ink(MUTED))), body, &mut state);
         }
@@ -342,7 +342,11 @@ pub fn draw(f: &mut Frame, app: &App) {
         let h = inner.height as usize;
         app.view_dims.set((h, lines.len()));
         let scroll = app.scroll.min(lines.len().saturating_sub(h));
-        let title = if lines.is_empty() { " (no messages) ".to_string() } else { format!(" {}–{} / {} ", scroll + 1, (scroll + h).min(lines.len()), lines.len()) };
+        let mut title = if lines.is_empty() { " (no messages) ".to_string() } else { format!(" {}–{} / {} ", scroll + 1, (scroll + h).min(lines.len()), lines.len()) };
+        if let Some(s) = reading.filter(|s| !s.skills.is_empty()) {
+            let list: Vec<String> = crate::stats::ranked(&s.skills).iter().map(|(k, n)| format!("{k} ×{n}")).collect();
+            title.push_str(&format!("· skills: {} ", list.join(" ")));
+        }
         f.render_widget(Block::new().borders(Borders::TOP).border_style(ink(MUTED)).title(title), body);
         f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), inner);
     } else if app.len() == 0 {
@@ -477,7 +481,8 @@ mod tests {
     use crate::tui::app::ProjectRow;
 
     fn app() -> App {
-        let s = SessionStat { id: "abcdef123456".into(), title: Some("Fix the bug".into()), messages: 7, bytes: 2_097_152, last: Some("2026-01-02T03:04:05Z".into()), ..Default::default() };
+        let skills = [("gss-review".to_string(), 2), ("jira".to_string(), 1)].into();
+        let s = SessionStat { id: "abcdef123456".into(), title: Some("Fix the bug".into()), messages: 7, bytes: 2_097_152, last: Some("2026-01-02T03:04:05Z".into()), skills, ..Default::default() };
         App::new(vec![ProjectRow {
             dir: "/c/projects/-x".into(),
             cwd: "/x/project".into(),
@@ -542,6 +547,7 @@ mod tests {
             Turn { role: "assistant", timestamp: None, model: None, text: "你好，我很好".into() },
         ];
         let out = render(&a);
+        assert!(out.contains("· skills: gss-review ×2 jira ×1"), "{out}");
         assert!(out.contains(&format!("User · {}", when(&Some("2026-01-02T03:04:05Z".into())))) && out.contains("how are you") && out.contains("Assistant") && out.contains('你') && out.contains('很'), "{out}");
         a.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         assert_eq!(a.view, View::Sessions);
@@ -611,6 +617,6 @@ mod tests {
         let mut a = app();
         a.handle_key(ratatui::crossterm::event::KeyEvent::new(ratatui::crossterm::event::KeyCode::Right, ratatui::crossterm::event::KeyModifiers::NONE));
         let out = render(&a);
-        assert!(out.contains("Fix the bug") && out.contains("abcdef12"), "{out}");
+        assert!(out.contains("Fix the bug") && out.contains("abcdef12") && out.contains("SKILLS") && out.contains("  3  "), "{out}");
     }
 }

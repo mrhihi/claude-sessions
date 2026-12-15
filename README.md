@@ -130,6 +130,7 @@ claude-sessions [PATH] [options]
 
 - Every `--sort` key except `path` sorts descending.
 - The `MEM` column counts the project's auto-memory files (`memory_files` in JSON). Directories that have memory but no sessions are listed too (`--since` drops them).
+- The `Skills` line counts skill uses: Skill tool calls plus `/name` commands that loaded a skill (built-ins like `/clear` are not counted), including those in the session's subagents. `-s` lists them under each session; JSON has `skills` per session and in totals.
 - Default excludes: `.git node_modules target .venv venv __pycache__ .idea .vscode dist build .next .cache`
 
 ```sh
@@ -324,7 +325,7 @@ Included and skipped:
 | User and assistant text; `[tool: Name] <first argument>` lines; `[image]` markers | Thinking blocks, tool results, subagent (sidechain) messages, meta messages |
 
 - Consecutive assistant lines sharing one message id become one turn.
-- Markdown starts with a title, then Session, Directory, Time (UTC) and Models lines; each turn is `## User|Assistant · timestamp`.
+- Markdown starts with a title, then Session, Directory, Time (UTC), Models and Skills lines; each turn is `## User|Assistant · timestamp`.
 - JSON is `{session, directory, turns[]}`; each turn has `role`, `timestamp`, `model`, `text`.
 
 ### memory
@@ -370,7 +371,7 @@ claude-sessions tui [PATH]
 - TUI timestamps use the system local timezone. Each list remembers its own sorting; original restores recently used projects first, newest sessions first, or memory index first.
 - Session counts, message counts, sizes, last-used times and memory counts refresh in the background every second, preserving the cursor, checked rows and reading position. Updates pause while menus, input or confirmation dialogs are open; `r` still reloads manually.
 - `PATH`: only show projects at or under this directory (default: all projects).
-- Lists every project (orphans in red; `MEM` counts memory files, and projects with only memory are listed too). `Enter` opens a menu for the directory: browse its sessions, browse its memory, open a shell or Claude Code there, or quit and `cd` there. `→` goes straight to the sessions; a session opens for reading.
+- Lists every project (orphans in red; `MEM` counts memory files, and projects with only memory are listed too). `Enter` opens a menu for the directory: browse its sessions, browse its memory, open a shell or Claude Code there, or quit and `cd` there. `→` goes straight to the sessions (the `SKILLS` column counts skill uses); a session opens for reading, with its skills in the header.
 - `--cd-file FILE`: where "quit and cd here" writes the chosen directory (default: print it to stdout after leaving the TUI).
 - `--claude-dir` and `--color` are honored.
 - Build with `--no-default-features` to leave the TUI (and its `ratatui` dependency) out.
