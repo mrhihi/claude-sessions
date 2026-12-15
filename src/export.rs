@@ -110,6 +110,10 @@ pub fn to_markdown(stat: &SessionStat, cwd: &Path, turns: &[Turn]) -> String {
     if !stat.models.is_empty() {
         out.push_str(&format!("- Models: {}\n", stat.models.keys().cloned().collect::<Vec<_>>().join(", ")));
     }
+    if !stat.skills.is_empty() {
+        let list: Vec<String> = crate::stats::ranked(&stat.skills).iter().map(|(k, n)| format!("{k} ×{n}")).collect();
+        out.push_str(&format!("- Skills: {}\n", list.join(", ")));
+    }
     for t in turns {
         let who = if t.role == "user" { "User" } else { "Assistant" };
         let when = t.timestamp.as_deref().map(|s| format!(" · {}", s.chars().take(19).collect::<String>().replace('T', " "))).unwrap_or_default();
@@ -143,6 +147,9 @@ mod tests {
         assert_eq!(t[1].text, "let me look\n\n[tool: Read] /a/b.rs");
         assert_eq!(t[2].text, "done");
         let md = to_markdown(&SessionStat { id: "s".into(), ..Default::default() }, Path::new("/a"), &t);
-        assert!(md.starts_with("# (untitled session)") && md.contains("## User") && md.contains("## Assistant"));
+        assert!(md.starts_with("# (untitled session)") && md.contains("## User") && md.contains("## Assistant") && !md.contains("- Skills:"));
+        let skills = [("a".to_string(), 1), ("b".to_string(), 2)].into();
+        let md = to_markdown(&SessionStat { id: "s".into(), skills, ..Default::default() }, Path::new("/a"), &t);
+        assert!(md.contains("- Skills: b ×2, a ×1\n"), "{md}");
     }
 }

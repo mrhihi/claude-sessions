@@ -5,7 +5,7 @@ use serde::Serialize;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::scan::{is_excluded, list_all_projects, session_files, strip_prefix_ci};
-use crate::stats::{Agg, SessionStat, analyze_session};
+use crate::stats::{Agg, SessionStat, analyze_session, ranked};
 use crate::style;
 
 #[derive(Serialize)]
@@ -247,6 +247,10 @@ pub fn print_text(r: &Report, detail: bool) {
                     style::dim(&format!("msgs {:>5}  out {:>8}", s.messages, human(s.usage.output))),
                     style::dim(&format!("{} → {}", ts(&s.first), ts(&s.last)))
                 );
+                if !s.skills.is_empty() {
+                    let list: Vec<String> = ranked(&s.skills).iter().map(|(k, n)| format!("{k} ×{n}")).collect();
+                    println!("    {}", style::dim(&format!("skills: {}", list.join("  "))));
+                }
             }
         }
     }
@@ -255,10 +259,39 @@ pub fn print_text(r: &Report, detail: bool) {
     println!();
     kv("Range", format!("{} → {} {}", ts(&r.total.first), ts(&r.total.last), style::dim("(UTC)")));
     kv("Size", format!("{:.1} MB on disk", r.total.bytes as f64 / 1_048_576.0));
-    let mut models: Vec<_> = r.total.models.iter().collect();
-    models.sort_by(|a, b| b.1.cmp(a.1));
-    let ms: Vec<String> = models.iter().map(|(m, n)| format!("{} {}", style::bold(m), style::dim(&format!("×{n}")))).collect();
+    let ms: Vec<String> = ranked(&r.total.models).iter().map(|(k, n)| format!("{} {}", style::bold(k), style::dim(&format!("×{n}")))).collect();
     kv("Models", if ms.is_empty() { "-".into() } else { ms.join("  ") });
+    let skills = grid(&ranked(&r.total.skills), terminal_width().saturating_sub(8));
+    kv("Skills", if skills.is_empty() { "-".into() } else { skills.join(&format!("\n{:8}", "")) });
+}
+
+fn terminal_width() -> usize {
+    #[cfg(feature = "tui")]
+    if let Ok((w, _)) = ratatui::crossterm::terminal::size() {
+        return w as usize;
+    }
+    100
+}
+
+/// Lays `name ×count` cells out in as many aligned columns as fit in `width`,
+/// filled top to bottom like `ls`. Returns one string per row.
+fn grid(items: &[(&String, &u64)], width: usize) -> Vec<String> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let nw = items.iter().map(|(k, _)| k.width()).max().unwrap_or(0);
+    let cw = items.iter().map(|(_, n)| n.to_string().len()).max().unwrap_or(0) + 1;
+    let cols = ((width + 2) / (nw + 1 + cw + 2)).clamp(1, items.len());
+    let rows = items.len().div_ceil(cols);
+    (0..rows)
+        .map(|r| {
+            let cells: Vec<String> = (0..cols)
+                .filter_map(|c| items.get(c * rows + r))
+                .map(|(k, n)| format!("{} {}", style::bold(&pad(k, nw)), style::dim(&format!("{:>cw$}", format!("×{n}")))))
+                .collect();
+            cells.join("  ")
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -359,6 +392,17 @@ mod tests {
         assert_eq!(r.memory_files, 4);
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["projects"][1]["memory_files"], 2);
+    }
+
+    #[test]
+    fn grid_fills_columns_top_to_bottom_and_aligns() {
+        let m: std::collections::BTreeMap<String, u64> =
+            [("aa", 12), ("b", 9), ("cccc", 3), ("d", 1), ("e", 1)].into_iter().map(|(k, n)| (k.to_string(), n)).collect();
+        let items = ranked(&m);
+        // cell = 4 (name) + 1 + 3 ("×12") = 8; two columns need 8 + 2 + 8 = 18 cells.
+        assert_eq!(grid(&items, 18), ["aa   ×12  d     ×1", "b     ×9  e     ×1", "cccc  ×3"]);
+        assert_eq!(grid(&items, 17).len(), 5);
+        assert!(grid(&[], 80).is_empty());
     }
 
     #[test]

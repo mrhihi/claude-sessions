@@ -130,6 +130,7 @@ claude-sessions [PATH] [選項]
 
 - 除了 `path` 之外，所有 `--sort` 都是由大到小。
 - `MEM` 欄是該專案的 auto-memory 檔案數（JSON 為 `memory_files`）。只有 memory、沒有 session 的目錄也會列出（`--since` 會把它們濾掉）。
+- `Skills` 行統計 skill 使用次數：Skill tool 呼叫，加上載入了 skill 的 `/名稱` 指令（`/clear` 等內建指令不算），包含該 session 的 subagent。`-s` 會列在每個 session 下方；JSON 的每個 session 與總計都有 `skills`。
 - 預設排除：`.git node_modules target .venv venv __pycache__ .idea .vscode dist build .next .cache`
 
 ```sh
@@ -324,7 +325,7 @@ claude-sessions export <ID> [選項]
 | 使用者與助理的文字；`[tool: Name] <第一個參數>` 行；`[image]` 標記 | thinking 區塊、工具結果、subagent（sidechain）訊息、meta 訊息 |
 
 - 共用同一個 message id 的連續助理行會合併成一個回合。
-- Markdown 以標題開頭，接著是 Session、Directory、Time (UTC)、Models 幾行；每個回合是 `## User|Assistant · 時間戳`。
+- Markdown 以標題開頭，接著是 Session、Directory、Time (UTC)、Models、Skills 幾行；每個回合是 `## User|Assistant · 時間戳`。
 - JSON 格式為 `{session, directory, turns[]}`，每個回合有 `role`、`timestamp`、`model`、`text`。
 
 ### memory
@@ -370,7 +371,7 @@ claude-sessions tui [PATH]
 - TUI 時間依系統本地時區顯示。各清單分別記住排序；原本順序為專案最近使用優先、session 由新到舊、memory 索引檔優先。
 - 每秒在背景更新 session 數、訊息數、大小、最後使用時間與 memory 檔數；保留游標、勾選與閱讀位置。選單、輸入及確認視窗開啟時暫緩更新；`r` 仍可手動重新載入。
 - `PATH`：只顯示位於該目錄（含子目錄）的專案（預設：所有專案）。
-- 列出所有專案（孤兒以紅色標示；`MEM` 欄為 memory 檔數，只有 memory 的專案也會列出），按 `Enter` 開啟該目錄的選單：查看 sessions、查看 memory、在該目錄開 shell 或 Claude Code、或離開並 `cd` 過去。`→` 直接進入 sessions；session 可開啟閱讀。
+- 列出所有專案（孤兒以紅色標示；`MEM` 欄為 memory 檔數，只有 memory 的專案也會列出），按 `Enter` 開啟該目錄的選單：查看 sessions、查看 memory、在該目錄開 shell 或 Claude Code、或離開並 `cd` 過去。`→` 直接進入 sessions（`SKILLS` 欄為 skill 使用次數）；session 可開啟閱讀，標題列會列出用過的 skill。
 - `--cd-file FILE`：「離開並 cd」把選到的目錄寫到這個檔案（預設在離開 TUI 後印到 stdout）。
 - 支援 `--claude-dir` 與 `--color`。
 - 以 `--no-default-features` 建置可不含 TUI（及其 `ratatui` 依賴）。

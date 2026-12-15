@@ -32,6 +32,8 @@ pub struct SessionStat {
     pub first: Option<String>,
     pub last: Option<String>,
     pub models: BTreeMap<String, u64>,
+    /// Skill uses, including those inside the session's subagent transcripts.
+    pub skills: BTreeMap<String, u64>,
     pub bytes: u64,
 }
 
@@ -44,6 +46,7 @@ pub struct Agg {
     pub first: Option<String>,
     pub last: Option<String>,
     pub models: BTreeMap<String, u64>,
+    pub skills: BTreeMap<String, u64>,
     pub bytes: u64,
 }
 
@@ -57,7 +60,17 @@ impl Agg {
         for (m, n) in &s.models {
             *self.models.entry(m.clone()).or_default() += n;
         }
+        for (k, n) in &s.skills {
+            *self.skills.entry(k.clone()).or_default() += n;
+        }
     }
+}
+
+/// Entries of a name → count map, most used first.
+pub fn ranked(m: &BTreeMap<String, u64>) -> Vec<(&String, &u64)> {
+    let mut v: Vec<_> = m.iter().collect();
+    v.sort_by(|a, b| b.1.cmp(a.1));
+    v
 }
 
 fn widen(first: &mut Option<String>, last: &mut Option<String>, f: Option<&str>, l: Option<&str>) {
@@ -83,6 +96,74 @@ fn is_tool_result_only(content: &Value) -> bool {
     }
 }
 
+/// Counts skill uses line by line: Skill tool calls (de-duplicated by tool_use id,
+/// as one assistant message spans several lines) and `/name` commands that the next
+/// user line confirms as a skill by loading it (built-ins like `/clear` are not).
+#[derive(Default)]
+struct SkillScan {
+    tool_ids: HashSet<String>,
+    pending: Option<String>,
+}
+
+const SKILL_LOADED: &str = "Base directory for this skill: ";
+
+impl SkillScan {
+    fn line(&mut self, v: &Value, skills: &mut BTreeMap<String, u64>) {
+        let content = v.pointer("/message/content").unwrap_or(&Value::Null);
+        match v.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                for b in content.as_array().into_iter().flatten() {
+                    if b.get("type").and_then(Value::as_str) != Some("tool_use") || b.get("name").and_then(Value::as_str) != Some("Skill") {
+                        continue;
+                    }
+                    if let Some(id) = b.get("id").and_then(Value::as_str) {
+                        if !self.tool_ids.insert(id.to_string()) {
+                            continue;
+                        }
+                    }
+                    if let Some(name) = b.pointer("/input/skill").and_then(Value::as_str) {
+                        *skills.entry(name.to_string()).or_default() += 1;
+                    }
+                }
+            }
+            Some("user") => {
+                let text = match content {
+                    Value::String(s) => s.as_str(),
+                    Value::Array(blocks) => blocks
+                        .iter()
+                        .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                        .and_then(|b| b.get("text").and_then(Value::as_str))
+                        .unwrap_or(""),
+                    _ => "",
+                };
+                if let Some(name) = self.pending.take() {
+                    if text.starts_with(SKILL_LOADED) {
+                        *skills.entry(name).or_default() += 1;
+                        return;
+                    }
+                }
+                self.pending = text
+                    .split_once("<command-name>")
+                    .and_then(|(_, rest)| rest.split_once("</command-name>"))
+                    .map(|(name, _)| name.trim().trim_start_matches('/').to_string())
+                    .filter(|n| !n.is_empty());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Adds the skill uses of one transcript file to `skills`.
+fn count_skills(path: &Path, skills: &mut BTreeMap<String, u64>) {
+    let Ok(file) = File::open(path) else { return };
+    let mut scan = SkillScan::default();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            scan.line(&v, skills);
+        }
+    }
+}
+
 /// Streams one session file. Unparseable lines are skipped. Assistant turns are
 /// written as several lines sharing one message id, so they are de-duplicated by id.
 pub fn analyze_session(path: &Path) -> SessionStat {
@@ -93,8 +174,10 @@ pub fn analyze_session(path: &Path) -> SessionStat {
     };
     let Ok(file) = File::open(path) else { return s };
     let mut seen = HashSet::new();
+    let mut scan = SkillScan::default();
     for line in BufReader::new(file).lines().map_while(Result::ok) {
         let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        scan.line(&v, &mut s.skills);
         if let Some(ts) = v.get("timestamp").and_then(Value::as_str) {
             let (mut f, mut l) = (s.first.take(), s.last.take());
             widen(&mut f, &mut l, Some(ts), Some(ts));
@@ -137,6 +220,12 @@ pub fn analyze_session(path: &Path) -> SessionStat {
             _ => {}
         }
     }
+    // Subagent transcripts live in `<id>/subagents/`; only their skill uses count here.
+    for e in fs::read_dir(path.with_extension("").join("subagents")).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == "jsonl") {
+            count_skills(&e.path(), &mut s.skills);
+        }
+    }
     s
 }
 
@@ -165,5 +254,34 @@ mod tests {
         assert_eq!(s.title.as_deref(), Some("T"));
         assert_eq!(s.first.as_deref(), Some("2026-01-01T00:00:00Z"));
         assert_eq!(s.last.as_deref(), Some("2026-01-01T00:00:03Z"));
+    }
+
+    #[test]
+    fn counts_skills_from_tool_calls_commands_and_subagents() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("abc.jsonl");
+        let skill = r#"{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"t1","name":"Skill","input":{"skill":"a"}}]}}"#;
+        let lines = [
+            skill,
+            skill,
+            r#"{"type":"user","message":{"content":"<command-message>p:foo</command-message>\n<command-name>/p:foo</command-name>"}}"#,
+            r#"{"type":"attachment"}"#,
+            r#"{"type":"user","isMeta":true,"message":{"content":[{"type":"text","text":"Base directory for this skill: /x\n\n# foo"}]}}"#,
+            r#"{"type":"user","message":{"content":"<command-name>/clear</command-name>"}}"#,
+            r#"{"type":"user","message":{"content":"hello"}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"text","text":"Base directory for this skill: /y"}]}}"#,
+        ];
+        fs::write(&f, lines.join("\n")).unwrap();
+        let sub = dir.path().join("abc").join("subagents");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("agent-x.jsonl"), skill).unwrap();
+        let s = analyze_session(&f);
+        assert_eq!(s.skills, BTreeMap::from([("a".to_string(), 2), ("p:foo".to_string(), 1)]));
+        assert_eq!(s.messages, 6, "subagent lines don't add messages");
+
+        let mut agg = Agg::default();
+        agg.add(&s);
+        agg.add(&s);
+        assert_eq!(agg.skills["a"], 4);
     }
 }
