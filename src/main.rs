@@ -97,7 +97,9 @@ enum Cmd {
     },
     /// Search the conversations (your prompts and Claude's replies) for text
     Search {
-        keyword: String,
+        /// Words that must all occur in the same message; quote a phrase to keep its spaces ('"foo bar"')
+        #[arg(required = true, num_args = 1.., value_name = "KEYWORD")]
+        keywords: Vec<String>,
         /// Only sessions of this directory and below (default: all)
         #[arg(long, value_name = "DIR")]
         path: Option<PathBuf>,
@@ -336,8 +338,9 @@ fn run(cli: Cli) -> Result<()> {
             };
             write_out(text, output)
         }
-        Some(Cmd::Search { keyword, path, ignore_case, limit, no_memory }) => {
-            search::run(&search::Opts { claude_dir, keyword, path, ignore_case, limit, memory: !no_memory })
+        Some(Cmd::Search { keywords, path, ignore_case, limit, no_memory }) => {
+            let query = search::Query::parse(&keywords.join(" "), ignore_case).context("nothing to search for")?;
+            search::run(&search::Opts { claude_dir, query, path, limit, memory: !no_memory })
         }
         Some(Cmd::Memory { path, all, json, cmd }) => run_memory(claude_dir, path, all, json, cmd),
         #[cfg(feature = "tui")]
