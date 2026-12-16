@@ -235,7 +235,17 @@ fn publish(install: bool) -> Result<()> {
     run_inherit("cargo", &["build", "--release", "--locked", "--package", "claude-sessions"])?;
     println!("Built {}", root().join("target/release/claude-sessions").display());
     if install {
-        run_inherit("cargo", &["install", "--path", ".", "--locked", "--force"])?;
+        // `cargo xtask` runs under rustup, which sets RUSTUP_TOOLCHAIN; `cargo install` warns
+        // that the default toolchain was overridden unless it is removed.
+        let status = Command::new("cargo")
+            .args(["install", "--path", ".", "--locked", "--force"])
+            .current_dir(root())
+            .env_remove("RUSTUP_TOOLCHAIN")
+            .status()
+            .context("cannot run cargo")?;
+        if !status.success() {
+            bail!("`cargo install --path . --locked --force` failed");
+        }
         println!("Installed claude-sessions into cargo's bin directory");
     }
     Ok(())
