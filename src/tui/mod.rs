@@ -6,8 +6,11 @@ mod app;
 mod ui;
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -16,8 +19,36 @@ use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 
 use crate::mv::{conflicts, running_claudes};
+use crate::search::{self, Hit, Query};
 use crate::{cp, export, memory, mv, rm, scan, stats};
-use app::{App, Effect, Mode, ProjectRow};
+use app::{App, Effect, Mode, ProjectRow, SEARCH_LIMIT, SearchJob};
+
+/// What the search worker reports for a job.
+enum SearchMsg {
+    Hit(Box<Hit>),
+    Done { truncated: bool },
+    Failed(String),
+}
+
+/// Runs one search job, sending its hits until it ends, is cancelled or reaches `SEARCH_LIMIT`.
+fn run_search(claude_dir: &Path, base: Option<&Path>, job: SearchJob, cancel: &AtomicBool, tx: &mpsc::Sender<(u64, SearchMsg)>) {
+    let Some(q) = Query::smart(&job.text) else { return };
+    let mut n = 0;
+    // A scoped job names one listed project, so the base path is already satisfied.
+    let base = if job.scope.is_some() { None } else { base };
+    let res = search::scan(claude_dir, base, job.scope.as_deref(), &q, job.memory, Some(cancel), |hit| {
+        if cancel.load(Ordering::Relaxed) || tx.send((job.id, SearchMsg::Hit(Box::new(hit)))).is_err() {
+            return ControlFlow::Break(());
+        }
+        n += 1;
+        if n >= SEARCH_LIMIT { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    });
+    let msg = match res {
+        Ok(()) => SearchMsg::Done { truncated: n >= SEARCH_LIMIT },
+        Err(e) => SearchMsg::Failed(format!("{e:#}")),
+    };
+    let _ = tx.send((job.id, msg));
+}
 
 fn find<'a>(app: &'a App, dir: &Path) -> Option<&'a ProjectRow> {
     app.rows.iter().find(|r| r.dir == dir)
@@ -100,6 +131,8 @@ fn outside(terminal: &mut DefaultTerminal, f: impl FnOnce() -> Result<()>, pause
 fn perform(terminal: &mut DefaultTerminal, claude_dir: &Path, base: Option<&Path>, app: &mut App, effect: Effect, chosen: &mut Option<PathBuf>) -> Result<bool> {
     let status = match effect {
         Effect::Quit => return Ok(true),
+        // Handled by the event loop; nothing on disk changed.
+        Effect::Search(_) => return Ok(false),
         Effect::Cd(dir) => {
             *chosen = Some(dir);
             return Ok(true);
@@ -195,6 +228,19 @@ pub fn run(claude_dir: &Path, path: Option<&Path>, cd_file: Option<&Path>) -> Re
             }
         }
     });
+    let (job_tx, job_rx) = mpsc::channel::<(SearchJob, Arc<AtomicBool>)>();
+    let (hit_tx, hit_rx) = mpsc::channel();
+    let search_dir = claude_dir.to_path_buf();
+    let search_base = base.clone();
+    // One search at a time: starting a job sets the previous job's cancel flag.
+    std::thread::spawn(move || {
+        for (job, cancel) in job_rx {
+            if !cancel.load(Ordering::Relaxed) {
+                run_search(&search_dir, search_base.as_deref(), job, &cancel, &hit_tx);
+            }
+        }
+    });
+    let mut cancel = Arc::new(AtomicBool::new(false));
     let mut next_refresh = Instant::now() + Duration::from_secs(1);
     let mut refreshing = false;
     let mut discard_refresh = false;
@@ -202,6 +248,21 @@ pub fn run(claude_dir: &Path, path: Option<&Path>, cd_file: Option<&Path>) -> Re
     let mut chosen = None;
     let result = (|| -> Result<()> {
         loop {
+            // Search hits never change the rows, so they are taken in any mode.
+            // A search the App stopped following (left, replaced, finished) is cancelled.
+            while let Ok((id, msg)) = hit_rx.try_recv() {
+                match msg {
+                    SearchMsg::Hit(hit) => app.search_hit(id, *hit),
+                    SearchMsg::Done { truncated } => app.search_done(id, truncated),
+                    SearchMsg::Failed(e) => {
+                        app.search_done(id, false);
+                        app.status = format!("Search failed: {e}");
+                    }
+                }
+            }
+            if !app.searching() {
+                cancel.store(true, Ordering::Relaxed);
+            }
             // Keep modal targets stable until the user finishes the operation.
             if matches!(app.mode, Mode::Normal | Mode::Filter | Mode::Help) {
                 if let Ok(result) = result_rx.try_recv() {
@@ -228,13 +289,21 @@ pub fn run(claude_dir: &Path, path: Option<&Path>, cd_file: Option<&Path>) -> Re
             if key.kind != KeyEventKind::Press {
                 continue;
             }
-            if let Some(effect) = app.handle_key(key) {
-                if perform(&mut terminal, claude_dir, base.as_deref(), &mut app, effect, &mut chosen)? {
-                    return Ok(());
+            match app.handle_key(key) {
+                Some(Effect::Search(job)) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    cancel = Arc::new(AtomicBool::new(false));
+                    let _ = job_tx.send((job, cancel.clone()));
                 }
-                // Discard a snapshot started before a management operation.
-                discard_refresh = refreshing;
-                next_refresh = Instant::now() + Duration::from_secs(1);
+                Some(effect) => {
+                    if perform(&mut terminal, claude_dir, base.as_deref(), &mut app, effect, &mut chosen)? {
+                        return Ok(());
+                    }
+                    // Discard a snapshot started before a management operation.
+                    discard_refresh = refreshing;
+                    next_refresh = Instant::now() + Duration::from_secs(1);
+                }
+                None => {}
             }
         }
     })();

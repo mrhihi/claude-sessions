@@ -287,21 +287,23 @@ claude-sessions doctor --fix [--delete] [--dry-run] [-y] [--force]
 搜尋提問與回覆的文字。
 
 ```sh
-claude-sessions search <KEYWORD> [選項]
+claude-sessions search <KEYWORD>... [選項]
 ```
 
 | 選項 | 說明 | 預設 |
 |---|---|---|
-| `<KEYWORD>` | 字面子字串（不是正規表示式），不可為空 | |
+| `<KEYWORD>...` | 一或多個字面子字串（不是正規表示式）；訊息須全部包含才算符合 | |
 | `-i`, `--ignore-case` | 不分大小寫 | 區分大小寫 |
 | `--path <DIR>` | 只搜尋此目錄及其子目錄的 session | 所有專案 |
 | `--limit <N>` | 比對到 N 則訊息後停止 | `20` |
 | `--no-memory` | 不搜尋 auto-memory 檔案 | 會搜尋 |
 
-- 先印出 `Memory` 區塊：每個符合的 memory 檔一筆（檔名、目錄、第一個符合的行），也計入 `--limit`。
+- 關鍵字以空白分隔。要搜尋含空白的片語，在 shell 引號內再加雙引號：`search '"foo bar"'`。
+  - `search "foo bar"` 是兩個關鍵字（`foo` 與 `bar` 出現在訊息任何位置即可），不是片語。
+- 先印出 `Memory` 區塊：每個包含全部關鍵字的 memory 檔一筆（檔名、目錄、第一個含第一個關鍵字的行），也計入 `--limit`。
 - 搜尋範圍與 `export` 相同，包含 `[tool: …]` 行。
 - 每個 session 會印出 8 碼 id、標題與目錄。
-- 每個命中會印出角色、`YYYY-MM-DD HH:MM` 與片段（該訊息第一個符合的行，符合處會標示）。
+- 每個命中會印出角色、`YYYY-MM-DD HH:MM` 與片段（該訊息第一個含第一個關鍵字的行，每個關鍵字都會標示）。
 - 結尾會顯示 `N match(es) in M session(s)`（有 memory 命中時再加上 `and K memory file(s)`）；若提早停止會提示調高 `--limit`；沒有結果則顯示 `(no matches)`。
 
 ### export
@@ -388,7 +390,9 @@ claude-sessions tui [PATH]
 | `M` | 開啟游標所在專案的 auto-memory（專案列表），或目前專案的 memory（Sessions 檢視） |
 | `S` | Memory 檢視：切到該專案的 sessions |
 | `Esc` / `←` | 返回（最上層的 `Esc` 先清除過濾，再按則離開；`←` 不會離開） |
-| `/` | 過濾（`Enter` 確認，`Esc` 清除） |
+| `/` | 過濾（`Enter` 確認，`Esc` 清除）；在 Sessions 檢視按 `Enter` 也會列出訊息內文符合的 session。閱讀時：在內文中尋找（`Enter` 保留，`Esc` 清除） |
+| `n` / `N` | 閱讀時：跳到下一個 / 上一個符合處 |
+| `F` | 搜尋訊息內文與 auto-memory：在專案列表搜尋所有專案，在 Sessions / Memory 檢視只搜尋該專案。結果邊找邊列出；`Enter` 開啟 session 並捲到符合的訊息（或開啟 memory 檔），關鍵字會標示出來；`Esc` 停止搜尋並返回 |
 | `o` | 只看孤兒 |
 | `s` | 開啟目前清單的排序選單：↑↓ 選欄位；`a` 升冪、`d` 降冪、`o` 原本順序；Enter 套用、Esc 取消 |
 | `d` | 刪除已勾選的列（沒勾選就是游標所在列）；`y` 確認，`n` / `Esc` 取消，`p` 切換 `--purge-config` |
@@ -401,6 +405,10 @@ claude-sessions tui [PATH]
 
 - 標題列會顯示游標位置：`n/總數` 與游標所在專案（或 session / memory 檔）的完整路徑，太長時從左邊截掉。
 - 從專案的 sessions 或 memory 返回時，游標會回到原本那個專案。
+- 搜尋字以空白分隔關鍵字；`"兩個 字"` 視為一個片語。輸入全為小寫時不分大小寫，含大寫字母時區分（smart case）。
+  - `F`：同一則訊息（或同一個 memory 檔）須包含所有關鍵字。搜尋在背景進行，最多 1000 筆。
+  - Sessions 過濾：標題 / ID 仍以輸入的整串文字比對，且一律不分大小寫；按 `Enter` 後，若某則訊息包含所有關鍵字，該 session 也會列出。
+  - 閱讀中尋找：每個關鍵字各自標示；標題列的 `k/N` 表示目前位於 N 個含符合處的行中的第 k 個。
 - Memory 檢視的 `d` 會刪除勾選的 memory 檔並移除其索引行（同 `memory rm`）；`p` 在此不適用。
 - 程式無法改變父 shell 的目錄，所以 `x` 是把路徑交回來。把下面函式加進 `~/.zshrc` / `~/.bashrc` 就能真的 `cd`：
 

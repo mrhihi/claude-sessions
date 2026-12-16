@@ -287,21 +287,23 @@ The two levels:
 Search the text of prompts and replies.
 
 ```sh
-claude-sessions search <KEYWORD> [options]
+claude-sessions search <KEYWORD>... [options]
 ```
 
 | Option | Meaning | Default |
 |---|---|---|
-| `<KEYWORD>` | Literal substring (not a regex); must not be empty | |
+| `<KEYWORD>...` | One or more literal substrings (not regexes); a message matches only when it contains all of them | |
 | `-i`, `--ignore-case` | Case-insensitive match | case-sensitive |
 | `--path <DIR>` | Only sessions of this directory and below | all projects |
 | `--limit <N>` | Stop after N matching messages | `20` |
 | `--no-memory` | Don't search the auto-memory files | searched |
 
-- A `Memory` block comes first: one hit per matching memory file (file, directory, first matching line). These count toward `--limit`.
+- Keywords are split on whitespace. To search for a phrase with spaces, put it in double quotes inside the shell quotes: `search '"foo bar"'`.
+  - `search "foo bar"` is two keywords (`foo` and `bar`, anywhere in the message), not a phrase.
+- A `Memory` block comes first: one hit per memory file that contains all the keywords (file, directory, first line with the first keyword). These count toward `--limit`.
 - It searches the same text as `export`, including `[tool: …]` lines.
 - Each session prints its 8-character id, title and directory.
-- Each hit prints role, `YYYY-MM-DD HH:MM` and a snippet (first matching line of the message, with the match highlighted).
+- Each hit prints role, `YYYY-MM-DD HH:MM` and a snippet (the message's first line with the first keyword, with every keyword highlighted).
 - The footer shows `N match(es) in M session(s)` (plus `and K memory file(s)` when memory matched), a hint to raise `--limit` if it stopped early, or `(no matches)`.
 
 ### export
@@ -388,7 +390,9 @@ claude-sessions tui [PATH]
 | `M` | Open the auto-memory of the project under the cursor (project list) or of the open project (Sessions view) |
 | `S` | Memory view: switch to the project's sessions |
 | `Esc` / `←` | Back (`Esc` in the top view clears the filter, then quits; `←` never quits) |
-| `/` | Filter (`Enter` confirms, `Esc` clears) |
+| `/` | Filter (`Enter` confirms, `Esc` clears); in the Sessions view `Enter` also lists the sessions whose messages match. While reading: find in the text (`Enter` keeps, `Esc` clears) |
+| `n` / `N` | While reading: jump to the next / previous match |
+| `F` | Search message text and auto-memory: from the project list in all projects, from a Sessions / Memory view in that project. Results fill in as they are found; `Enter` reads the session at the match (or the memory file) with the words highlighted; `Esc` stops the search and goes back |
 | `o` | Orphans only |
 | `s` | Open sorting for the current list: ↑↓ choose a column; `a` ascending, `d` descending, `o` original; Enter apply, Esc cancel |
 | `d` | Delete ticked rows (or the row under the cursor); confirm with `y`, cancel with `n` / `Esc`, `p` toggles `--purge-config` |
@@ -401,6 +405,10 @@ claude-sessions tui [PATH]
 
 - The title bar shows where the cursor is: `n/total` and the full path of the project (or the session / memory file) under it, cut from the left when it doesn't fit.
 - Going back from a project's sessions or memory puts the cursor on that project again.
+- Search text is space-separated words; `"two words"` keeps a phrase. Case is ignored unless the text has an uppercase letter (smart case).
+  - `F`: every word must occur in the same message (or memory file). Searches run in the background and stop at 1000 hits.
+  - Sessions filter: the title / ID still matches the whole text as typed, always ignoring case; after `Enter`, a session is also listed when one of its messages holds every word.
+  - Find while reading: each word is highlighted wherever it occurs; the title shows `k/N`, the current match among the N lines holding one.
 - In the Memory view, `d` deletes the ticked memory files and their index lines (like `memory rm`); `p` does not apply there.
 - A program cannot change its parent shell's directory, so `x` hands the path back instead. Add this wrapper to `~/.zshrc` / `~/.bashrc` to really `cd`:
 

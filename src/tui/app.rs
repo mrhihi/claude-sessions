@@ -11,7 +11,11 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::export::{Turn, load_turns};
 use crate::memory::{self, MemoryFile};
 use crate::scan::{list_all_projects, session_files, strip_prefix_ci};
+use crate::search::{Hit, Query};
 use crate::stats::{SessionStat, analyze_session};
+
+/// A TUI search stops after this many hits.
+pub const SEARCH_LIMIT: usize = 1000;
 
 pub struct ProjectRow {
     pub dir: PathBuf,
@@ -143,6 +147,48 @@ pub enum View {
     Memory,
     /// Reading one memory file.
     MemoryFile,
+    /// Hits of a search over message text (and memory).
+    Results,
+}
+
+/// A search for the background worker. `text` is parsed with `Query::smart`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchJob {
+    pub id: u64,
+    pub text: String,
+    /// Only this project folder (`ProjectRow::dir`); `None` searches every project shown.
+    pub scope: Option<PathBuf>,
+    pub memory: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchState {
+    Searching,
+    Done { truncated: bool },
+}
+
+/// Where the reading views should scroll to; resolved by the renderer, which knows the wrapped lines.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Jump {
+    /// The first match in this turn (index into `turns`), or the turn itself.
+    Turn(usize),
+    NextHit,
+    PrevHit,
+}
+
+/// What the search in flight fills.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Target {
+    Results,
+    Content,
+}
+
+/// The list `F` was pressed in, restored when leaving the results.
+#[derive(Clone)]
+struct Origin {
+    view: View,
+    key: Option<String>,
+    filter: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,6 +214,14 @@ pub enum Effect {
     ExportMemory { dir: PathBuf, path: String },
     /// Quit and hand this directory to the caller.
     Cd(PathBuf),
+    /// Start this search, stopping the one in flight. (A search the App no longer
+    /// follows is stopped by the event loop; see `App::searching`.)
+    Search(SearchJob),
+}
+
+/// The session id of a session file (its name without `.jsonl`).
+pub fn session_id(file: &Path) -> String {
+    file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 /// Apply a text-editing key to `text` with the caret at char index `cursor`.
@@ -208,6 +262,8 @@ pub enum InputKind {
     Copy(PathBuf),
     Export { dir: PathBuf, id: String },
     ExportMemory(PathBuf),
+    /// Search message text (and memory) of this project folder, or of every project.
+    Search(Option<PathBuf>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -218,6 +274,8 @@ pub enum Mode {
     Confirm { question: String, effect: Effect },
     Input { label: String, text: String, cursor: usize, kind: InputKind },
     Help,
+    /// Typing the text to find in the reading views.
+    Find,
     /// A message that must not be missed (a refused delete); any key dismisses it.
     Notice(String),
     /// What to do with the directory of project `row` (index into `App::rows`).
@@ -245,14 +303,38 @@ pub struct App {
     pub status: String,
     /// Conversation of the session being read (`View::Session`).
     pub turns: Vec<Turn>,
-    pub scroll: usize,
+    /// First line shown in the reading views; the renderer clamps it and applies `pending_jump`.
+    pub scroll: Cell<usize>,
+    pub pending_jump: Cell<Option<Jump>>,
     /// (viewport height, total lines) of the session text, written by the renderer so
     /// scrolling can be clamped here.
     pub view_dims: Cell<(usize, usize)>,
-    /// Cursor of the session list, restored when leaving `View::Session`.
+    /// Cursor of the list a reading view was opened from, restored when leaving it.
     list_cursor: usize,
     /// The memory file being read (`View::MemoryFile`) and its text.
     pub memo: Option<(PathBuf, String)>,
+    /// Id of the session being read (`View::Session`).
+    pub reading_id: Option<String>,
+    /// The list a reading view returns to: Sessions, Memory or Results.
+    pub reading_from: View,
+    /// Text to highlight while reading, and its caret (chars).
+    pub find: String,
+    pub find_cursor: usize,
+    /// (current match, 1-based or 0 for none; total matching lines), written by the renderer.
+    pub find_hits: Cell<(usize, usize)>,
+    /// Hits of the last `F` search, its text, scope and progress.
+    pub results: Vec<Hit>,
+    pub results_query: String,
+    results_scope: Option<PathBuf>,
+    pub results_state: SearchState,
+    results_from: Origin,
+    /// Sessions-view filter matched against message text: its progress (`None`: not
+    /// started) and the session ids found.
+    pub content: Option<SearchState>,
+    pub content_ids: HashSet<String>,
+    /// Id and target of the search in flight; hits of any other id are stale.
+    job: Option<(u64, Target)>,
+    last_job: u64,
 }
 
 impl App {
@@ -274,10 +356,25 @@ impl App {
             mode: Mode::Normal,
             status: String::new(),
             turns: Vec::new(),
-            scroll: 0,
+            scroll: Cell::new(0),
+            pending_jump: Cell::new(None),
             view_dims: Cell::new((0, 0)),
             list_cursor: 0,
             memo: None,
+            reading_id: None,
+            reading_from: View::Sessions,
+            find: String::new(),
+            find_cursor: 0,
+            find_hits: Cell::new((0, 0)),
+            results: Vec::new(),
+            results_query: String::new(),
+            results_scope: None,
+            results_state: SearchState::Done { truncated: false },
+            results_from: Origin { view: View::Projects, key: None, filter: String::new() },
+            content: None,
+            content_ids: HashSet::new(),
+            job: None,
+            last_job: 0,
         }
     }
 
@@ -286,38 +383,41 @@ impl App {
         let project = self.rows.get(self.proj).map(|p| p.dir.clone());
         let reading = self.view;
         if matches!(reading, View::Session | View::MemoryFile) {
-            self.view = if reading == View::Session { View::Sessions } else { View::Memory };
+            self.view = self.reading_from;
             self.cursor = self.list_cursor;
         }
         let key = self.cursor_key();
         self.rows = rows;
-        if self.view != View::Projects {
-            match project.and_then(|dir| self.rows.iter().position(|p| p.dir == dir)) {
-                Some(i) => self.proj = i,
-                None => {
-                    self.view = View::Projects;
-                    self.selected.clear();
-                    self.turns.clear();
-                    self.memo = None;
-                }
+        let found = project.and_then(|dir| self.rows.iter().position(|p| p.dir == dir));
+        if let Some(i) = found {
+            self.proj = i;
+        } else if self.view == View::Results {
+            // The results do not depend on the project; only the way back does.
+            if self.results_from.view != View::Projects {
+                self.results_from = Origin { view: View::Projects, key: None, filter: String::new() };
             }
+        } else if self.view != View::Projects {
+            self.view = View::Projects;
+            self.selected.clear();
+            self.clear_content();
         }
         let keys = self.all_keys();
-        let position = key.and_then(|k| keys.iter().position(|v| *v == k));
-        if let Some(i) = position {
+        if let Some(i) = key.and_then(|k| keys.iter().position(|v| *v == k)) {
             self.cursor = i;
         }
         self.clamp();
-        let valid: HashSet<String> = match self.view {
-            View::Projects => self.rows.iter().map(ProjectRow::key).collect(),
-            View::Sessions => self.rows.get(self.proj).map(|p| p.sessions.iter().map(|s| s.id.clone()).collect()).unwrap_or_default(),
-            View::Memory => self.rows.get(self.proj).map(|p| p.memory.iter().map(|m| m.file.clone()).collect()).unwrap_or_default(),
-            _ => HashSet::new(),
+        let valid: Option<HashSet<String>> = match self.view {
+            View::Projects => Some(self.rows.iter().map(ProjectRow::key).collect()),
+            View::Sessions => Some(self.rows[self.proj].sessions.iter().map(|s| s.id.clone()).collect()),
+            View::Memory => Some(self.rows[self.proj].memory.iter().map(|m| m.file.clone()).collect()),
+            _ => None,
         };
-        self.selected.retain(|k| valid.contains(k));
+        if let Some(valid) = valid {
+            self.selected.retain(|k| valid.contains(k));
+        }
         if matches!(reading, View::Session | View::MemoryFile) {
             self.list_cursor = self.cursor;
-            if position.is_some() && self.view != View::Projects {
+            if found.is_some() && self.view != View::Projects && self.still_there(reading) {
                 self.view = reading;
             } else {
                 self.turns.clear();
@@ -326,12 +426,21 @@ impl App {
         }
     }
 
+    /// The session or memory file being read still exists in the drilled project.
+    fn still_there(&self, reading: View) -> bool {
+        let Some(p) = self.rows.get(self.proj) else { return false };
+        match reading {
+            View::Session => self.reading_id.as_ref().is_some_and(|id| p.sessions.iter().any(|s| s.id == *id)),
+            _ => self.memo.as_ref().is_some_and(|(path, _)| p.memory.iter().any(|m| m.path == *path)),
+        }
+    }
+
     /// Swap in freshly loaded rows, keeping the cursor on screen and dropping stale ticks.
     pub fn reload(&mut self, rows: Vec<ProjectRow>) {
         self.rows = rows;
         self.selected.clear();
         if self.view == View::Session {
-            self.view = View::Sessions;
+            self.view = self.reading_from;
             self.turns.clear();
             self.cursor = self.list_cursor;
         }
@@ -340,7 +449,7 @@ impl App {
             match self.memo.as_ref().and_then(|(p, _)| std::fs::read_to_string(p).ok().map(|t| (p.clone(), t))) {
                 Some(m) => self.memo = Some(m),
                 None => {
-                    self.view = View::Memory;
+                    self.view = self.reading_from;
                     self.memo = None;
                     self.cursor = self.list_cursor;
                 }
@@ -385,7 +494,7 @@ impl App {
         let mut v: Vec<usize> = (0..p.sessions.len())
             .filter(|i| {
                 let s = &p.sessions[*i];
-                self.matches(&format!("{} {}", s.id, s.title.as_deref().unwrap_or("")))
+                self.matches(&format!("{} {}", s.id, s.title.as_deref().unwrap_or(""))) || self.content_ids.contains(&s.id)
             })
             .collect();
         v.sort_by(|a, b| {
@@ -430,6 +539,16 @@ impl App {
         v
     }
 
+    /// Indices into `results`, filtered.
+    pub fn visible_results(&self) -> Vec<usize> {
+        (0..self.results.len())
+            .filter(|i| match &self.results[*i] {
+                Hit::Memory { project, file, snippet } => self.matches(&format!("{} {} {}", project.cwd.display(), file.file, snippet.text)),
+                Hit::Turn { project, session, snippet, .. } => self.matches(&format!("{} {} {}", project.cwd.display(), session_id(session), snippet.text)),
+            })
+            .collect()
+    }
+
     fn memory_under_cursor(&self) -> Option<&MemoryFile> {
         let p = self.rows.get(self.proj)?;
         self.visible_memory().get(self.cursor).map(|i| &p.memory[*i])
@@ -440,6 +559,7 @@ impl App {
             View::Projects => self.visible_projects().len(),
             View::Sessions => self.visible_sessions().len(),
             View::Memory => self.visible_memory().len(),
+            View::Results => self.visible_results().len(),
             View::Session | View::MemoryFile => 0,
         }
     }
@@ -459,7 +579,7 @@ impl App {
             View::Projects => self.visible_projects().get(self.cursor).map(|i| self.rows[*i].key()),
             View::Sessions => self.visible_sessions().get(self.cursor).map(|i| self.rows[self.proj].sessions[*i].id.clone()),
             View::Memory => self.memory_under_cursor().map(|m| m.file.clone()),
-            View::Session | View::MemoryFile => None,
+            View::Session | View::MemoryFile | View::Results => None,
         }
     }
 
@@ -469,7 +589,7 @@ impl App {
             View::Projects => self.visible_projects().iter().map(|i| self.rows[*i].key()).collect(),
             View::Sessions => self.visible_sessions().iter().map(|i| self.rows[self.proj].sessions[*i].id.clone()).collect(),
             View::Memory => self.visible_memory().iter().map(|i| self.rows[self.proj].memory[*i].file.clone()).collect(),
-            View::Session | View::MemoryFile => vec![],
+            View::Session | View::MemoryFile | View::Results => vec![],
         }
     }
 
@@ -501,7 +621,7 @@ impl App {
                     effect: Effect::DeleteProjects(rows.iter().map(|r| r.dir.clone()).collect()),
                 };
             }
-            View::Session | View::MemoryFile => {}
+            View::Session | View::MemoryFile | View::Results => {}
             View::Memory => {
                 let Some(p) = self.rows.get(self.proj) else { return };
                 let index = if keys.iter().any(|k| k == memory::INDEX) { " (incl. the MEMORY.md index)" } else { "" };
@@ -560,15 +680,43 @@ impl App {
         match self.mode.clone() {
             Mode::Normal => self.key_normal(key),
             Mode::Filter => {
+                let before = self.filter.clone();
+                let mut effect = None;
                 match key.code {
-                    KeyCode::Enter => self.mode = Mode::Normal,
+                    KeyCode::Enter => {
+                        self.mode = Mode::Normal;
+                        if self.view == View::Sessions {
+                            effect = self.search_content();
+                        }
+                    }
                     KeyCode::Esc => {
                         self.filter.clear();
                         self.mode = Mode::Normal;
                     }
                     _ => edit_line(&mut self.filter, &mut self.filter_cursor, key),
                 }
+                // The content matches belong to the filter text they were searched for.
+                if self.view == View::Sessions && self.filter != before {
+                    self.clear_content();
+                }
                 self.clamp();
+                effect
+            }
+            Mode::Find => {
+                self.find_hits.set((0, 0));
+                match key.code {
+                    KeyCode::Enter => {
+                        self.mode = Mode::Normal;
+                        if !self.find.is_empty() {
+                            self.pending_jump.set(Some(Jump::NextHit));
+                        }
+                    }
+                    KeyCode::Esc => {
+                        self.find.clear();
+                        self.mode = Mode::Normal;
+                    }
+                    _ => edit_line(&mut self.find, &mut self.find_cursor, key),
+                }
                 None
             }
             Mode::Notice(_) => {
@@ -599,12 +747,13 @@ impl App {
                         if t.is_empty() {
                             return None;
                         }
-                        return Some(match kind {
-                            InputKind::Move(src) => Effect::Move { src, dst: t },
-                            InputKind::Copy(src) => Effect::Copy { src, dst: t },
-                            InputKind::Export { dir, id } => Effect::Export { dir, id, path: t },
-                            InputKind::ExportMemory(dir) => Effect::ExportMemory { dir, path: t },
-                        });
+                        return match kind {
+                            InputKind::Move(src) => Some(Effect::Move { src, dst: t }),
+                            InputKind::Copy(src) => Some(Effect::Copy { src, dst: t }),
+                            InputKind::Export { dir, id } => Some(Effect::Export { dir, id, path: t }),
+                            InputKind::ExportMemory(dir) => Some(Effect::ExportMemory { dir, path: t }),
+                            InputKind::Search(scope) => self.search_results(t, scope),
+                        };
                     }
                     _ => {
                         edit_line(&mut text, &mut cursor, key);
@@ -625,7 +774,7 @@ impl App {
     pub fn sort_columns(&self) -> &'static [Sort] {
         match self.view {
             View::Projects => &[Sort::Path, Sort::Sessions, Sort::Memory, Sort::Messages, Sort::Size, Sort::LastUsed],
-            View::Sessions | View::Session => &[Sort::Id, Sort::Title, Sort::Messages, Sort::Size, Sort::LastUsed],
+            View::Sessions | View::Session | View::Results => &[Sort::Id, Sort::Title, Sort::Messages, Sort::Size, Sort::LastUsed],
             View::Memory | View::MemoryFile => &[Sort::Path, Sort::Kind, Sort::Description, Sort::Size, Sort::LastUsed],
         }
     }
@@ -633,7 +782,7 @@ impl App {
     fn current_sort(&self) -> (Sort, SortOrder) {
         match self.view {
             View::Projects => (self.sort, self.sort_order),
-            View::Sessions | View::Session => self.session_sort,
+            View::Sessions | View::Session | View::Results => self.session_sort,
             View::Memory | View::MemoryFile => self.memory_sort,
         }
     }
@@ -733,6 +882,7 @@ impl App {
         self.proj = row;
         self.view = View::Sessions;
         self.selected.clear();
+        self.clear_content();
         self.cursor = 0;
     }
 
@@ -745,6 +895,143 @@ impl App {
         }
         self.open_project(row);
         self.view = View::Memory;
+    }
+
+    /// A search job for `target`; hits of earlier jobs are ignored from now on.
+    fn new_job(&mut self, text: String, scope: Option<PathBuf>, target: Target) -> Effect {
+        self.last_job += 1;
+        self.job = Some((self.last_job, target));
+        Effect::Search(SearchJob { id: self.last_job, text, scope, memory: target == Target::Results })
+    }
+
+    /// Stops following the search in flight if it fills `target`.
+    fn drop_job(&mut self, target: Target) {
+        if self.job.is_some_and(|(_, t)| t == target) {
+            self.job = None;
+        }
+    }
+
+    /// A search is in flight. When this turns false the event loop stops the worker,
+    /// so every way of dropping a search also cancels it.
+    pub fn searching(&self) -> bool {
+        self.job.is_some()
+    }
+
+    /// `F`: ask what to search for. The project list searches every project, the
+    /// Sessions / Memory lists the drilled one, the results page the same scope again.
+    fn ask_search(&mut self) {
+        let scope = match self.view {
+            View::Projects => None,
+            View::Sessions | View::Memory => match self.rows.get(self.proj) {
+                Some(p) => Some(p.dir.clone()),
+                None => return,
+            },
+            View::Results => self.results_scope.clone(),
+            View::Session | View::MemoryFile => return,
+        };
+        let place = match &scope {
+            None => "all projects".to_string(),
+            Some(dir) => self.rows.iter().find(|r| r.dir == *dir).map_or_else(|| dir.display().to_string(), |r| r.cwd.display().to_string()),
+        };
+        let text = self.results_query.clone();
+        self.mode = Mode::Input { label: format!("Search {place} (every word must match)"), cursor: text.chars().count(), text, kind: InputKind::Search(scope) };
+    }
+
+    /// Shows the results page and starts filling it.
+    fn search_results(&mut self, text: String, scope: Option<PathBuf>) -> Option<Effect> {
+        Query::smart(&text)?;
+        if self.view != View::Results {
+            self.results_from = Origin { view: self.view, key: self.cursor_key(), filter: std::mem::take(&mut self.filter) };
+        }
+        // The new job replaces a content search in flight; keep what it found so far,
+        // marked as stopped early.
+        if self.job.is_some_and(|(_, t)| t == Target::Content) {
+            self.content = Some(SearchState::Done { truncated: true });
+        }
+        self.view = View::Results;
+        self.cursor = 0;
+        self.results.clear();
+        self.results_state = SearchState::Searching;
+        self.results_query = text.clone();
+        self.results_scope = scope.clone();
+        Some(self.new_job(text, scope, Target::Results))
+    }
+
+    /// Sessions view: also list the sessions whose messages match the filter.
+    fn search_content(&mut self) -> Option<Effect> {
+        let dir = self.rows.get(self.proj)?.dir.clone();
+        Query::smart(&self.filter)?;
+        self.content = Some(SearchState::Searching);
+        self.content_ids.clear();
+        Some(self.new_job(self.filter.clone(), Some(dir), Target::Content))
+    }
+
+    fn clear_content(&mut self) {
+        self.content = None;
+        self.content_ids.clear();
+        self.drop_job(Target::Content);
+    }
+
+    /// A hit of search `id`, from the worker. Hits of stale searches are dropped.
+    pub fn search_hit(&mut self, id: u64, hit: Hit) {
+        match self.job {
+            Some((j, Target::Results)) if j == id => self.results.push(hit),
+            Some((j, Target::Content)) if j == id => {
+                if let Hit::Turn { session, .. } = &hit {
+                    self.content_ids.insert(session_id(session));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Search `id` finished; `truncated`: it stopped at `SEARCH_LIMIT` hits.
+    pub fn search_done(&mut self, id: u64, truncated: bool) {
+        let state = SearchState::Done { truncated };
+        match self.job {
+            Some((j, Target::Results)) if j == id => self.results_state = state,
+            Some((j, Target::Content)) if j == id => self.content = Some(state),
+            _ => return,
+        }
+        self.job = None;
+    }
+
+    /// Switches from the current list to reading `view`, highlighting `find` and, when
+    /// it is not empty, scrolling to `jump`.
+    fn start_reading(&mut self, view: View, find: String, jump: Jump) {
+        self.reading_from = self.view;
+        self.list_cursor = self.cursor;
+        self.scroll.set(0);
+        self.view_dims.set((0, 0));
+        self.find_hits.set((0, 0));
+        self.pending_jump.set((!find.is_empty()).then_some(jump));
+        self.find_cursor = find.chars().count();
+        self.find = find;
+        self.view = view;
+    }
+
+    /// Results page: read the session at the hit's message, or the memory file.
+    fn open_hit(&mut self) {
+        let Some(hit) = self.visible_results().get(self.cursor).map(|i| self.results[*i].clone()) else { return };
+        let (Hit::Memory { project, .. } | Hit::Turn { project, .. }) = &hit;
+        let Some(row) = self.rows.iter().position(|r| r.dir == project.dir) else {
+            self.status = format!("{} is no longer listed", project.cwd.display());
+            return;
+        };
+        self.proj = row;
+        let find = self.results_query.clone();
+        match hit {
+            Hit::Turn { session, turn, .. } => {
+                self.turns = load_turns(&session);
+                self.reading_id = Some(session_id(&session));
+                self.start_reading(View::Session, find, Jump::Turn(turn));
+            }
+            Hit::Memory { file, .. } => {
+                let text = std::fs::read_to_string(&file.path).unwrap_or_else(|e| format!("(cannot read: {e})"));
+                self.memo = Some((file.path, text));
+                self.start_reading(View::MemoryFile, find, Jump::NextHit);
+            }
+        }
     }
 
     /// Where the cursor is, for the title bar: `n/total` and the full path (or session /
@@ -776,6 +1063,7 @@ impl App {
                     None => format!("{} › memory", p.cwd.display()),
                 })
             }
+            View::Results => Some(format!("search \"{}\" › {}", self.results_query, pos(self.visible_results().len()))),
             View::Session | View::MemoryFile => None,
         }
     }
@@ -791,21 +1079,20 @@ impl App {
             View::Sessions => {
                 let Some(p) = self.rows.get(self.proj) else { return };
                 let Some(i) = self.visible_sessions().get(self.cursor).copied() else { return };
-                self.turns = load_turns(&p.dir.join(format!("{}.jsonl", p.sessions[i].id)));
-                self.list_cursor = self.cursor;
-                self.scroll = 0;
-                self.view_dims.set((0, 0));
-                self.view = View::Session;
+                let id = p.sessions[i].id.clone();
+                self.turns = load_turns(&p.dir.join(format!("{id}.jsonl")));
+                // Listed for its messages: highlight what matched.
+                let find = if self.content_ids.contains(&id) { self.filter.clone() } else { String::new() };
+                self.reading_id = Some(id);
+                self.start_reading(View::Session, find, Jump::NextHit);
             }
             View::Memory => {
                 let Some(path) = self.memory_under_cursor().map(|m| m.path.clone()) else { return };
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| format!("(cannot read: {e})"));
                 self.memo = Some((path, text));
-                self.list_cursor = self.cursor;
-                self.scroll = 0;
-                self.view_dims.set((0, 0));
-                self.view = View::MemoryFile;
+                self.start_reading(View::MemoryFile, String::new(), Jump::NextHit);
             }
+            View::Results => self.open_hit(),
             View::Session | View::MemoryFile => {}
         }
     }
@@ -813,28 +1100,30 @@ impl App {
     /// Esc / ←: go one level up (in the project list: clear the filter; ← does nothing).
     fn back(&mut self) {
         match self.view {
-            View::Session => {
-                self.view = View::Sessions;
+            View::Session | View::MemoryFile => {
+                self.view = self.reading_from;
                 self.turns.clear();
+                self.memo = None;
+                self.reading_id = None;
                 self.cursor = self.list_cursor;
             }
-            View::MemoryFile => {
-                self.view = View::Memory;
-                self.memo = None;
-                self.cursor = self.list_cursor;
+            View::Results => {
+                self.drop_job(Target::Results);
+                let o = self.results_from.clone();
+                self.view = o.view;
+                self.filter = o.filter;
+                self.filter_cursor = self.filter.chars().count();
+                self.cursor = o.key.and_then(|k| self.all_keys().iter().position(|v| *v == k)).unwrap_or(0);
             }
             View::Sessions | View::Memory => {
                 self.view = View::Projects;
                 self.selected.clear();
                 // Back onto the project we came from (it may have moved after a sort or reload).
                 self.cursor = self.visible_projects().iter().position(|i| *i == self.proj).unwrap_or(0);
+                self.clear_content();
             }
             View::Projects => self.filter.clear(),
         }
-    }
-
-    pub fn list_cursor(&self) -> usize {
-        self.list_cursor
     }
 
     fn max_scroll(&self) -> usize {
@@ -850,6 +1139,15 @@ impl App {
                 self.back();
                 return None;
             }
+            KeyCode::Char('/') => {
+                self.find_cursor = self.find.chars().count();
+                self.mode = Mode::Find;
+                return None;
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') if !self.find.is_empty() => {
+                self.pending_jump.set(Some(if key.code == KeyCode::Char('n') { Jump::NextHit } else { Jump::PrevHit }));
+                return None;
+            }
             KeyCode::Down | KeyCode::Char('j') => 1,
             KeyCode::Up | KeyCode::Char('k') => -1,
             KeyCode::PageDown | KeyCode::Char(' ') => page,
@@ -863,7 +1161,7 @@ impl App {
             KeyCode::Char('e') if self.view == View::MemoryFile => return self.memo.as_ref().map(|(p, _)| Effect::EditMemory(p.clone())),
             _ => return None,
         };
-        self.scroll = (self.scroll as isize).saturating_add(delta).clamp(0, self.max_scroll() as isize) as usize;
+        self.scroll.set((self.scroll.get() as isize).saturating_add(delta).clamp(0, self.max_scroll() as isize) as usize);
         None
     }
 
@@ -874,6 +1172,12 @@ impl App {
         self.status.clear();
         if matches!(self.view, View::Session | View::MemoryFile) {
             return self.key_session(key);
+        }
+        // The results page has no ticks, sorting or management keys.
+        let list_key = matches!(key.code, KeyCode::Down | KeyCode::Up | KeyCode::PageDown | KeyCode::PageUp | KeyCode::Home | KeyCode::End)
+            || matches!(key.code, KeyCode::Char('j' | 'k' | 'g' | 'G' | '/' | '?' | 'q' | 'F'));
+        if self.view == View::Results && !list_key && !matches!(key.code, KeyCode::Esc | KeyCode::Left | KeyCode::Enter | KeyCode::Right) {
+            return None;
         }
         match key.code {
             KeyCode::Char('q') => return Some(Effect::Quit),
@@ -936,6 +1240,7 @@ impl App {
             }
             KeyCode::Char('e') => self.ask_export(),
             KeyCode::Char('x') if self.view == View::Memory => self.ask_export(),
+            KeyCode::Char('F') => self.ask_search(),
             KeyCode::Char('r') => return Some(Effect::Reload),
             KeyCode::Char('?') => self.mode = Mode::Help,
             _ => {}
@@ -1164,9 +1469,14 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let line = |t: &str, text: &str| format!("{{\"type\":\"{t}\",\"message\":{{\"role\":\"{t}\",\"content\":\"{text}\"}}}}\n");
         std::fs::write(d.path().join("s1.jsonl"), line("user", "hello there") + &line("assistant", "你好")).unwrap();
+        let rows = session_rows(d.path());
+        (d, App::new(rows))
+    }
+
+    fn session_rows(dir: &Path) -> Vec<ProjectRow> {
         let mut r = row("/p", false, vec![sess("s1", "2026-01-01", 5), sess("s0", "2025-01-01", 5)]);
-        r.dir = d.path().to_path_buf();
-        (d, App::new(vec![r]))
+        r.dir = dir.to_path_buf();
+        vec![r]
     }
 
     #[test]
@@ -1199,15 +1509,15 @@ mod tests {
         code(&mut a, KeyCode::Right);
         a.view_dims.set((5, 12));
         press(&mut a, "G");
-        assert_eq!(a.scroll, 7);
+        assert_eq!(a.scroll.get(), 7);
         press(&mut a, "j");
-        assert_eq!(a.scroll, 7);
+        assert_eq!(a.scroll.get(), 7);
         code(&mut a, KeyCode::PageUp);
-        assert_eq!(a.scroll, 3);
+        assert_eq!(a.scroll.get(), 3);
         press(&mut a, "g");
-        assert_eq!(a.scroll, 0);
+        assert_eq!(a.scroll.get(), 0);
         press(&mut a, "k");
-        assert_eq!(a.scroll, 0);
+        assert_eq!(a.scroll.get(), 0);
     }
 
     #[test]
@@ -1386,6 +1696,188 @@ mod tests {
         code(&mut a, KeyCode::Enter);
         press(&mut a, "?");
         assert_eq!(a.mode, Mode::Help);
+    }
+
+    fn turn_hit(dir: &Path, id: &str, turn: usize) -> Hit {
+        let snippet = crate::search::Snippet { text: "hello there".into(), ranges: vec![(0, 5)] };
+        let project = crate::scan::Project { dir: dir.to_path_buf(), cwd: "/p".into() };
+        Hit::Turn { project, session: dir.join(format!("{id}.jsonl")), turn, role: "user", timestamp: None, snippet }
+    }
+
+    #[test]
+    fn f_asks_for_a_search_scoped_to_where_it_was_pressed() {
+        let mut a = app();
+        press(&mut a, "F");
+        assert!(matches!(a.mode, Mode::Input { kind: InputKind::Search(None), .. }), "{:?}", a.mode);
+        press(&mut a, "needle");
+        assert_eq!(code(&mut a, KeyCode::Enter), Some(Effect::Search(SearchJob { id: 1, text: "needle".into(), scope: None, memory: true })));
+        assert_eq!((a.view, a.results_state), (View::Results, SearchState::Searching));
+        assert!(press(&mut a, "sd ").is_empty() && a.mode == Mode::Normal, "no sorting, deleting or ticking here");
+        assert!(a.searching());
+        assert_eq!(code(&mut a, KeyCode::Esc), None);
+        assert_eq!(a.view, View::Projects);
+        assert!(!a.searching(), "leaving the results stops the search");
+        press(&mut a, "j");
+        code(&mut a, KeyCode::Right);
+        press(&mut a, "F");
+        let Mode::Input { text, .. } = &a.mode else { panic!() };
+        assert_eq!(text, "needle", "the last query is offered again");
+        let eff = code(&mut a, KeyCode::Enter);
+        assert_eq!(eff, Some(Effect::Search(SearchJob { id: 2, text: "needle".into(), scope: Some("/claude/projects/-b-beta".into()), memory: true })));
+    }
+
+    #[test]
+    fn hits_of_the_current_search_accumulate_and_stale_ones_are_dropped() {
+        let (d, mut a) = session_app();
+        press(&mut a, "Fhello");
+        code(&mut a, KeyCode::Enter);
+        a.search_hit(1, turn_hit(d.path(), "s1", 0));
+        a.search_hit(1, turn_hit(d.path(), "s1", 1));
+        a.search_hit(7, turn_hit(d.path(), "s1", 1));
+        a.search_done(7, false);
+        assert_eq!((a.results.len(), a.results_state), (2, SearchState::Searching));
+        a.search_done(1, true);
+        assert_eq!(a.results_state, SearchState::Done { truncated: true });
+        a.search_hit(1, turn_hit(d.path(), "s1", 1));
+        assert_eq!(a.len(), 2, "nothing arrives after done");
+        press(&mut a, "/zzz");
+        assert_eq!(a.len(), 0, "the hits can be filtered");
+    }
+
+    #[test]
+    fn opening_a_hit_reads_the_session_at_the_match_and_esc_goes_back_the_same_way() {
+        let (d, mut a) = session_app();
+        code(&mut a, KeyCode::Right);
+        code(&mut a, KeyCode::Down); // s0
+        press(&mut a, "Fhello");
+        code(&mut a, KeyCode::Enter);
+        a.search_hit(1, turn_hit(d.path(), "s1", 1));
+        code(&mut a, KeyCode::Enter);
+        assert_eq!((a.view, a.reading_id.as_deref(), a.turns.len()), (View::Session, Some("s1"), 2));
+        assert_eq!((a.find.as_str(), a.pending_jump.get()), ("hello", Some(Jump::Turn(1))));
+        assert_eq!(code(&mut a, KeyCode::Esc), None);
+        assert_eq!(a.view, View::Results);
+        code(&mut a, KeyCode::Left);
+        assert!(!a.searching());
+        assert_eq!((a.view, a.cursor), (View::Sessions, 1), "back on s0");
+    }
+
+    #[test]
+    fn results_restore_the_list_filter_on_the_way_back() {
+        let mut a = app();
+        press(&mut a, "/beta");
+        code(&mut a, KeyCode::Enter);
+        press(&mut a, "Fx");
+        code(&mut a, KeyCode::Enter);
+        assert!(a.filter.is_empty(), "the list filter does not hide hits");
+        code(&mut a, KeyCode::Esc);
+        assert_eq!((a.view, a.filter.as_str(), cwds(&a)), (View::Projects, "beta", vec!["/b/beta".to_string()]));
+    }
+
+    #[test]
+    fn results_return_to_a_session_listed_by_its_messages() {
+        let (d, mut a) = session_app();
+        code(&mut a, KeyCode::Right);
+        press(&mut a, "/hello");
+        code(&mut a, KeyCode::Enter);
+        a.search_hit(1, turn_hit(d.path(), "s1", 0));
+        a.search_hit(1, turn_hit(d.path(), "s0", 0));
+        a.search_done(1, false);
+        press(&mut a, "j"); // s0, 2/2
+        press(&mut a, "Fhello");
+        code(&mut a, KeyCode::Enter);
+        press(&mut a, "/zz");
+        code(&mut a, KeyCode::Esc); // filtering the hits leaves the list's content matches alone
+        code(&mut a, KeyCode::Esc);
+        assert_eq!((a.view, a.filter.as_str(), a.cursor), (View::Sessions, "hello", 1));
+        assert_eq!(a.visible_sessions().len(), 2);
+    }
+
+    #[test]
+    fn f_while_the_content_search_runs_keeps_what_it_found() {
+        let (d, mut a) = session_app();
+        code(&mut a, KeyCode::Right);
+        press(&mut a, "/hello");
+        code(&mut a, KeyCode::Enter);
+        a.search_hit(1, turn_hit(d.path(), "s1", 0));
+        press(&mut a, "Fhello");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!(a.content, Some(SearchState::Done { truncated: true }), "stopped early");
+        a.search_hit(1, turn_hit(d.path(), "s0", 0));
+        code(&mut a, KeyCode::Esc);
+        assert_eq!(a.visible_sessions(), vec![0], "late hits of the replaced search are dropped");
+    }
+
+    #[test]
+    fn sessions_filter_also_lists_sessions_whose_messages_match() {
+        let (d, mut a) = session_app();
+        code(&mut a, KeyCode::Right);
+        press(&mut a, "/hello");
+        assert!(a.visible_sessions().is_empty(), "no title or id holds it");
+        let eff = code(&mut a, KeyCode::Enter);
+        assert_eq!(eff, Some(Effect::Search(SearchJob { id: 1, text: "hello".into(), scope: Some(d.path().to_path_buf()), memory: false })));
+        a.search_hit(1, turn_hit(d.path(), "s1", 0));
+        a.search_done(1, false);
+        assert_eq!((a.visible_sessions(), a.content), (vec![0], Some(SearchState::Done { truncated: false })));
+        code(&mut a, KeyCode::Enter);
+        assert_eq!((a.view, a.find.as_str(), a.pending_jump.get()), (View::Session, "hello", Some(Jump::NextHit)));
+        code(&mut a, KeyCode::Esc);
+        assert_eq!(a.visible_sessions(), vec![0], "still listed after reading");
+        // Editing the filter drops the content matches and stops a search in flight.
+        code(&mut a, KeyCode::Enter); // not in Filter mode: reads again
+        code(&mut a, KeyCode::Esc);
+        press(&mut a, "/");
+        code(&mut a, KeyCode::Enter);
+        assert!(a.searching());
+        press(&mut a, "/x");
+        assert!(a.content.is_none() && a.content_ids.is_empty() && !a.searching());
+        code(&mut a, KeyCode::Esc);
+        code(&mut a, KeyCode::Esc);
+        assert_eq!(a.view, View::Projects);
+    }
+
+    #[test]
+    fn find_while_reading_sets_text_and_jumps() {
+        let (_d, mut a) = session_app();
+        code(&mut a, KeyCode::Right);
+        code(&mut a, KeyCode::Right);
+        assert!(a.find.is_empty() && a.pending_jump.get().is_none());
+        press(&mut a, "n");
+        assert!(a.pending_jump.get().is_none(), "n does nothing without find text");
+        press(&mut a, "/");
+        assert_eq!(a.mode, Mode::Find);
+        press(&mut a, "you");
+        code(&mut a, KeyCode::Enter);
+        assert_eq!((a.find.as_str(), a.pending_jump.take()), ("you", Some(Jump::NextHit)));
+        press(&mut a, "N");
+        assert_eq!(a.pending_jump.take(), Some(Jump::PrevHit));
+        press(&mut a, "/");
+        code(&mut a, KeyCode::Esc);
+        assert!(a.find.is_empty());
+        assert_eq!(a.view, View::Session, "Esc in find only clears it");
+    }
+
+    #[test]
+    fn refresh_keeps_reading_and_returns_to_where_it_was_opened_from() {
+        let (d, mut a) = session_app();
+        code(&mut a, KeyCode::Right);
+        code(&mut a, KeyCode::Enter);
+        a.refresh(session_rows(d.path()));
+        assert_eq!(a.view, View::Session, "reading from the list survives a refresh");
+        code(&mut a, KeyCode::Esc);
+        press(&mut a, "Fhello");
+        code(&mut a, KeyCode::Enter);
+        a.search_hit(1, turn_hit(d.path(), "s1", 0));
+        code(&mut a, KeyCode::Enter);
+        a.refresh(session_rows(d.path()));
+        assert_eq!((a.view, a.reading_from), (View::Session, View::Results));
+        let mut rows = session_rows(d.path());
+        rows[0].sessions.retain(|s| s.id != "s1");
+        a.refresh(rows);
+        assert_eq!((a.view, a.results.len()), (View::Results, 1), "the session is gone: back to the results");
+        code(&mut a, KeyCode::Enter);
+        a.reload(vec![]);
+        assert_eq!(a.view, View::Results, "reload also returns to the results");
     }
 
     #[test]
